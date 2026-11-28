@@ -25,9 +25,28 @@ function createActivityFeatureRouter(activityType) {
 
     router.get("/", async (req, res, next) => {
         try {
-            return res.json({
-                activities: await listBrokerActivities(req.prisma, req.currentUser, activityType)
-            });
+            const rows = await listBrokerActivities(req.prisma, req.currentUser, activityType);
+            const activities = rows.map(activity => ({
+                id: activity.id,
+                recordType: "ORIENTATION",
+                activityType: activity.activityType,
+                type: activity.activityType,
+                companyId: activity.company.id,
+                companyName: activity.company.name,
+                brokerAdmin: activity.brokerAdmin,
+                status: activity.status,
+                startedAt: activity.startedAt,
+                endedAt: activity.endedAt,
+                startLatitude: activity.startLatitude == null ? null : Number(activity.startLatitude),
+                startLongitude: activity.startLongitude == null ? null : Number(activity.startLongitude),
+                endLatitude: activity.endLatitude == null ? null : Number(activity.endLatitude),
+                endLongitude: activity.endLongitude == null ? null : Number(activity.endLongitude),
+                salesId: activity.salesId,
+                salesAgent: activity.sales.fullName,
+                email: activity.sales.email,
+                createdAt: activity.createdAt
+            }));
+            return res.json({ activities });
         } catch (error) {
             return next(error);
         }
