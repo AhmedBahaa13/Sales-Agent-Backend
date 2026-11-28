@@ -80,10 +80,18 @@ function transactionPrisma(txOverrides = {}) {
                 phone: "01111111111", details: "Introduced"
             })
         },
+        orientation: {
+            findFirst: async () => ({ companyId: "company-1" }),
+            findMany: async () => [{
+                companyId: "company-1",
+                company: { id: "company-1", name: "Nile Developments" }
+            }]
+        }
     };
     if (txOverrides.visit) tx.visit = { ...tx.visit, ...txOverrides.visit };
     if (txOverrides.client) tx.client = { ...tx.client, ...txOverrides.client };
     if (txOverrides.clientSource) tx.clientSource = { ...tx.clientSource, ...txOverrides.clientSource };
+    if (txOverrides.orientation) tx.orientation = { ...tx.orientation, ...txOverrides.orientation };
     if (txOverrides.$queryRawUnsafe) tx.$queryRawUnsafe = txOverrides.$queryRawUnsafe;
     return {
         calls,
@@ -132,7 +140,7 @@ test("direct visit creates a client source and links visit to client and sales m
     assert.equal(calls.visitCreate.clientId, "client-1");
     assert.equal(calls.visitCreate.clientSourceId, "source-1");
     assert.equal(calls.visitCreate.source, "DIRECT");
-    assert.equal("companyId" in calls.visitCreate, false);
+    assert.equal(calls.visitCreate.companyId, null);
     assert.equal("teamId" in calls.visitCreate, false);
     assert.equal(visit.id, "visit-1");
 });
@@ -168,6 +176,32 @@ test("indirect visit rejects a source that does not belong to the sales man", as
     );
 });
 
+test("indirect visit links to a Company only after the Sales Man has an Orientation", async () => {
+    const { prisma, calls } = transactionPrisma();
+    await startVisit(prisma, "sales-1", baseVisitInput({
+        source: "INDIRECT",
+        companyId: "company-1",
+        sourceDetails: null
+    }));
+    assert.equal(calls.sourceCreate, null);
+    assert.equal(calls.visitCreate.clientSourceId, null);
+    assert.equal(calls.visitCreate.companyId, "company-1");
+});
+
+test("indirect visit rejects a Company not oriented by the current Sales Man", async () => {
+    const { prisma } = transactionPrisma({
+        orientation: { findFirst: async () => null }
+    });
+    await assert.rejects(
+        () => startVisit(prisma, "sales-1", baseVisitInput({
+            source: "INDIRECT",
+            companyId: "company-from-another-sales",
+            sourceDetails: null
+        })),
+        error => error.status === 403
+    );
+});
+
 test("a second active visit is rejected", async () => {
     const { prisma, calls } = transactionPrisma({
         visit: {
@@ -193,23 +227,31 @@ test("only Sales Men can create visits", async () => {
     );
 });
 
-test("Sales Men see only their own saved sources and canCreateVisit", async () => {
+test("Sales Men see only Companies from their own Orientations", async () => {
     const prisma = {
         user: {
             findUnique: async () => ({ id: "sales-1", fullName: "Sales One", role: "SALES_MAN", isActive: true })
         },
         visit: { findFirst: async () => null },
-        clientSource: {
+        orientation: {
             findMany: async ({ where }) => {
-                assert.deepEqual(where, { createdById: "sales-1" });
-                return [{ id: "source-1", sourceType: "REFERRAL", name: "Referrer" }];
+                assert.deepEqual(where, { salesId: "sales-1", activityType: "ORIENTATION" });
+                return [
+                    { companyId: "company-1", company: { id: "company-1", name: "Nile Developments" } },
+                    { companyId: "company-1", company: { id: "company-1", name: "Nile Developments" } },
+                    { companyId: "company-2", company: { id: "company-2", name: "Palm Hills" } }
+                ];
             }
         }
     };
 
     const options = await getVisitOptions(prisma, "sales-1");
     assert.equal(options.canCreateVisit, true);
-    assert.equal(options.clientSources.length, 1);
+    assert.deepEqual(options.companies, [
+        { id: "company-1", name: "Nile Developments" },
+        { id: "company-2", name: "Palm Hills" }
+    ]);
+    assert.deepEqual(options.clientSources, []);
 });
 
 test("completing a visit updates only the owner's active visit", async () => {

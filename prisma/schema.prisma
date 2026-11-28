@@ -88,6 +88,7 @@ model Company {
 
   createdBy   User?        @relation("CompanyCreator", fields: [createdById], references: [id], onDelete: SetNull)
   orientations Orientation[]
+  visits      Visit[]
 
   @@index([createdById])
   @@index([normalizedName])
@@ -133,7 +134,8 @@ model Visit {
   salesId         String
   clientId        String
   source          VisitSource
-  clientSourceId  String
+  clientSourceId  String?
+  companyId       String?
   startedAt       DateTime    @db.DateTime(3)
   endedAt         DateTime?   @db.DateTime(3)
   startLatitude   Decimal     @db.Decimal(10, 7)
@@ -146,11 +148,13 @@ model Visit {
 
   sales       User         @relation("VisitCreator", fields: [salesId], references: [id], onDelete: Restrict)
   client      Client       @relation(fields: [clientId], references: [id], onDelete: Restrict)
-  clientSource ClientSource @relation(fields: [clientSourceId], references: [id], onDelete: Restrict)
+  clientSource ClientSource? @relation(fields: [clientSourceId], references: [id], onDelete: Restrict)
+  company      Company?      @relation(fields: [companyId], references: [id], onDelete: Restrict)
 
   @@index([salesId, status, startedAt])
   @@index([clientId, startedAt])
   @@index([clientSourceId])
+  @@index([companyId])
   @@map("visit")
 }
 

@@ -6,7 +6,7 @@ const { authenticateToken } = require("../middleware/auth.middleware");
 
 const router = express.Router();
 const ACCESS_TOKEN_TTL = "15m";
-const REFRESH_TOKEN_DAYS = 30;
+const REFRESH_TOKEN_DAYS = 90;
 
 function hashRefreshToken(token) {
     return createHash("sha256").update(token).digest("hex");

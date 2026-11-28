@@ -8,6 +8,7 @@ const companyRoutes = require("./src/routes/company.routes");
 const dashboardRoutes = require("./src/routes/dashboard.routes");
 const visitRoutes = require("./src/routes/visits.routes");
 const brokerActivityRoutes = require("./src/routes/broker-activities.routes");
+const { createActivityFeatureRouter } = require("./src/routes/activity-feature.routes");
 const teamRoutes = require("./src/routes/teams.routes");
 const userRoutes = require("./src/routes/users.routes");
 const adRoutes = require("./src/routes/ads.routes");
@@ -84,7 +85,10 @@ app.use(express.static(path.join(__dirname, "public")));
     app.use("/api/companies", companyRoutes);
     app.use("/api/dashboard", dashboardRoutes);
     app.use("/api/visits", visitRoutes);
+    // Backward-compatible combined endpoint; new clients use feature-specific routes.
     app.use("/api/activities", brokerActivityRoutes);
+    app.use("/api/orientations", createActivityFeatureRouter("ORIENTATION"));
+    app.use("/api/workshops", createActivityFeatureRouter("WORKSHOP"));
     app.use("/api/teams", teamRoutes);
     app.use("/api/users", userRoutes);
     app.use("/api/ads", adRoutes);
