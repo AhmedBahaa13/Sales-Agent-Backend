@@ -91,6 +91,7 @@ function transactionPrisma(txOverrides = {}) {
     if (txOverrides.visit) tx.visit = { ...tx.visit, ...txOverrides.visit };
     if (txOverrides.client) tx.client = { ...tx.client, ...txOverrides.client };
     if (txOverrides.clientSource) tx.clientSource = { ...tx.clientSource, ...txOverrides.clientSource };
+    if (txOverrides.orientation) tx.orientation = { ...tx.orientation, ...txOverrides.orientation };
     if (txOverrides.$queryRawUnsafe) tx.$queryRawUnsafe = txOverrides.$queryRawUnsafe;
     return {
         calls,
