@@ -54,6 +54,132 @@ function getSalesIdsForRole(user, users, teams) {
     return [user.id];
 }
 
+router.get("/metrics", async (req, res, next) => {
+    try {
+        const { getVisibleSalesIds } = require("../utils/sales-scope");
+        const salesIds = await getVisibleSalesIds(req.prisma, req.currentUser);
+        const period = String(req.query.period || "thisMonth");
+        const now = new Date();
+        let startDate = null;
+
+        if (period === "thisMonth") {
+            startDate = new Date(now.getFullYear(), now.getMonth(), 1);
+        } else if (period === "30d") {
+            startDate = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+        } else if (period === "90d") {
+            startDate = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000);
+        } else if (period !== "all") {
+            return res.status(400).json({ message: "Unsupported dashboard period" });
+        }
+
+        const emptyMetrics = { meetings: 0, visits: 0, orientations: 0, workshops: 0, ads: 0 };
+        if (!salesIds.length) {
+            return res.json({
+                period,
+                metrics: emptyMetrics,
+                performance: { completed: 0, pending: 0, completionRate: 0, averageDurationMinutes: null },
+                trend: [],
+                activityMix: Object.entries(emptyMetrics).map(([type, count]) => ({ type, count }))
+            });
+        }
+
+        const dateFilter = startDate ? { gte: startDate } : undefined;
+        const visitWhere = { salesId: { in: salesIds }, ...(dateFilter ? { startedAt: dateFilter } : {}) };
+        const activityWhere = { salesId: { in: salesIds }, ...(dateFilter ? { startedAt: dateFilter } : {}) };
+        const adWhere = { salesId: { in: salesIds }, ...(dateFilter ? { createdAt: dateFilter } : {}) };
+
+        const [
+            visits, completedVisits, pendingVisits,
+            orientations, completedOrientations, pendingOrientations,
+            workshops, completedWorkshops, pendingWorkshops, ads
+        ] = await Promise.all([
+            req.prisma.visit.count({ where: visitWhere }),
+            req.prisma.visit.count({ where: { ...visitWhere, status: "COMPLETED" } }),
+            req.prisma.visit.count({ where: { ...visitWhere, status: "IN_PROGRESS" } }),
+            req.prisma.orientation.count({ where: { ...activityWhere, activityType: "ORIENTATION" } }),
+            req.prisma.orientation.count({ where: { ...activityWhere, activityType: "ORIENTATION", status: "COMPLETED" } }),
+            req.prisma.orientation.count({ where: { ...activityWhere, activityType: "ORIENTATION", status: "IN_PROGRESS" } }),
+            req.prisma.orientation.count({ where: { ...activityWhere, activityType: "WORKSHOP" } }),
+            req.prisma.orientation.count({ where: { ...activityWhere, activityType: "WORKSHOP", status: "COMPLETED" } }),
+            req.prisma.orientation.count({ where: { ...activityWhere, activityType: "WORKSHOP", status: "IN_PROGRESS" } }),
+            req.prisma.ad.count({ where: adWhere })
+        ]);
+
+        const completed = completedVisits + completedOrientations + completedWorkshops;
+        const pending = pendingVisits + pendingOrientations + pendingWorkshops;
+        const tracked = completed + pending;
+        const placeholders = salesIds.map(() => "?").join(",");
+        const dateClause = startDate ? " AND startedAt >= ?" : "";
+        const dateParams = startDate ? [startDate] : [];
+        const avgSql =
+            "SELECT AVG(TIMESTAMPDIFF(SECOND, startedAt, endedAt)) / 60 AS averageMinutes FROM (" +
+            "SELECT startedAt, endedAt FROM visit WHERE salesId IN (" + placeholders + ") AND status = 'COMPLETED' AND endedAt IS NOT NULL" + dateClause +
+            " UNION ALL " +
+            "SELECT startedAt, endedAt FROM orientation WHERE salesId IN (" + placeholders + ") AND status = 'COMPLETED' AND endedAt IS NOT NULL" + dateClause +
+            ") AS completed_activities";
+        const avgRows = await req.prisma.$queryRawUnsafe(
+            avgSql, ...salesIds, ...dateParams, ...salesIds, ...dateParams
+        );
+        const avg = avgRows[0]?.averageMinutes;
+        const averageDurationMinutes = avg == null ? null : Math.round(Number(avg));
+
+        const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 5, 1);
+        async function monthlyCounts(table, dateColumn, filterSql = "") {
+            const sql =
+                "SELECT DATE_FORMAT(`" + dateColumn + "`, '%Y-%m') AS monthKey, COUNT(*) AS total " +
+                "FROM `" + table + "` WHERE salesId IN (" + placeholders + ") AND `" + dateColumn + "` >= ? " +
+                filterSql + " GROUP BY DATE_FORMAT(`" + dateColumn + "`, '%Y-%m')";
+            return req.prisma.$queryRawUnsafe(sql, ...salesIds, sixMonthsAgo);
+        }
+        const [visitMonths, orientationMonths, workshopMonths, adMonths] = await Promise.all([
+            monthlyCounts("visit", "startedAt"),
+            monthlyCounts("orientation", "startedAt", "AND activityType = 'ORIENTATION'"),
+            monthlyCounts("orientation", "startedAt", "AND activityType = 'WORKSHOP'"),
+            monthlyCounts("ad", "createdAt")
+        ]);
+        const makeMap = rows => new Map(rows.map(row => [String(row.monthKey), Number(row.total)]));
+        const visitMap = makeMap(visitMonths);
+        const orientationMap = makeMap(orientationMonths);
+        const workshopMap = makeMap(workshopMonths);
+        const adMap = makeMap(adMonths);
+        const trend = [];
+        for (let offset = 5; offset >= 0; offset -= 1) {
+            const month = new Date(now.getFullYear(), now.getMonth() - offset, 1);
+            const key = month.getFullYear() + "-" + String(month.getMonth() + 1).padStart(2, "0");
+            const visitCount = visitMap.get(key) || 0;
+            const orientationCount = orientationMap.get(key) || 0;
+            const workshopCount = workshopMap.get(key) || 0;
+            const adCount = adMap.get(key) || 0;
+            trend.push({
+                month: key,
+                label: month.toLocaleString("en", { month: "short" }),
+                visits: visitCount,
+                orientations: orientationCount,
+                workshops: workshopCount,
+                ads: adCount,
+                total: visitCount + orientationCount + workshopCount + adCount
+            });
+        }
+
+        const metrics = { meetings: 0, visits, orientations, workshops, ads };
+        return res.json({
+            period,
+            generatedAt: new Date().toISOString(),
+            metrics,
+            performance: {
+                completed,
+                pending,
+                completionRate: tracked ? Math.round(completed / tracked * 100) : 0,
+                averageDurationMinutes
+            },
+            trend,
+            activityMix: Object.entries(metrics).map(([type, count]) => ({ type, count }))
+        });
+    } catch (error) {
+        return next(error);
+    }
+});
+
 router.get("/overview", async (req, res, next) => {
     try {
         const user = await req.prisma.user.findUnique({
