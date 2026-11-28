@@ -1,6 +1,7 @@
 const clean = value => value == null ? null : String(value).trim() || null;
 const normalize = value => String(value || "").normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
 const DIRECT_SOURCE_TYPES = new Set(["CRM", "REFERRAL", "PERSONAL", "FREELANCER"]);
+const { getVisibleSalesIds } = require("../utils/sales-scope");
 
 function httpError(status, message) {
     const error = new Error(message);
@@ -29,7 +30,8 @@ async function getActiveVisit(prisma, salesId) {
             source: true,
             startedAt: true,
             client: { select: { id: true, name: true, phone: true } },
-            clientSource: { select: { id: true, sourceType: true, name: true } }
+            clientSource: { select: { id: true, sourceType: true, name: true } },
+            company: { select: { id: true, name: true } }
         }
     });
 
@@ -40,6 +42,7 @@ async function getActiveVisit(prisma, salesId) {
         clientPhone: visit.client.phone,
         source: visit.source,
         clientSource: visit.clientSource,
+        company: visit.company,
         startedAt: visit.startedAt
     } : null;
 }
@@ -51,26 +54,26 @@ async function getVisitOptions(prisma, userId) {
     });
     if (!user || !user.isActive) throw httpError(401, "User account is unavailable");
 
-    const [activeVisit, clientSources] = await Promise.all([
+    const [activeVisit, orientationRows] = await Promise.all([
         user.role === "SALES_MAN" ? getActiveVisit(prisma, userId) : Promise.resolve(null),
         user.role === "SALES_MAN"
-            ? prisma.clientSource.findMany({
-                where: { createdById: userId },
-                select: {
-                    id: true,
-                    sourceType: true,
-                    name: true,
-                    phone: true,
-                    details: true
-                },
-                orderBy: { createdAt: "desc" }
+            ? prisma.orientation.findMany({
+                where: { salesId: userId, activityType: "ORIENTATION" },
+                select: { companyId: true, company: { select: { id: true, name: true } } },
+                orderBy: { startedAt: "desc" }
             })
             : Promise.resolve([])
     ]);
-
+    const companiesById = new Map();
+    for (const row of orientationRows) {
+        if (!companiesById.has(row.companyId)) {
+            companiesById.set(row.companyId, { id: row.company.id, name: row.company.name });
+        }
+    }
     return {
         activeVisit,
-        clientSources,
+        companies: [...companiesById.values()],
+        clientSources: [],
         canCreateVisit: user.role === "SALES_MAN"
     };
 }
@@ -80,7 +83,8 @@ function normalizeVisitInput(input = {}) {
     const clientPhone = clean(input.clientPhone);
     const clientEmail = clean(input.clientEmail);
     const source = String(input.source || "").trim().toUpperCase();
-    const clientSourceId = clean(input.clientSourceId);
+    const clientSourceId = clean(input.clientSourceId); // legacy indirect source support
+    const companyId = clean(input.companyId);
     const sourceTypeInput = clean(input.sourceDetails?.sourceType);
     const sourceType = sourceTypeInput ? sourceTypeInput.toUpperCase() : null;
     const sourceName = clean(input.sourceDetails?.name);
@@ -109,17 +113,33 @@ function normalizeVisitInput(input = {}) {
         if (sourcePhone && sourcePhone.length > 40) {
             throw httpError(400, "Source phone must not exceed 40 characters");
         }
-    } else if (!clientSourceId) {
-        throw httpError(400, "Indirect visits require a saved client source");
+    } else if (!companyId && !clientSourceId) {
+        throw httpError(400, "Indirect visits require a Company from your Orientations");
     } else if (sourceDetails && (sourceType || sourceName || sourcePhone)) {
-        throw httpError(400, "Select a saved source for indirect visits");
+        throw httpError(400, "Select a Company for indirect visits");
     }
 
     return {
-        clientName, clientPhone, clientEmail, source, clientSourceId,
+        clientName, clientPhone, clientEmail, source, clientSourceId, companyId,
         sourceDetails: source === "DIRECT" ? { sourceType, name: sourceName, phone: sourcePhone, details: sourceDetails } : null,
         notes
     };
+}
+
+async function listVisits(prisma, user) {
+    const salesIds = await getVisibleSalesIds(prisma, user);
+    if (!salesIds.length) return [];
+    return prisma.visit.findMany({
+        where: { salesId: { in: salesIds } },
+        orderBy: { startedAt: "desc" },
+        take: 200,
+        include: {
+            client: { select: { id: true, name: true, phone: true, email: true } },
+            clientSource: { select: { id: true, sourceType: true, name: true, phone: true, details: true } },
+            company: { select: { id: true, name: true } },
+            sales: { select: { id: true, fullName: true, email: true } }
+        }
+    });
 }
 
 async function startVisit(prisma, userId, input) {
@@ -172,7 +192,8 @@ async function startVisit(prisma, userId, input) {
             });
         }
 
-        let clientSource;
+        let clientSource = null;
+        let companyId = null;
         if (normalized.source === "DIRECT") {
             clientSource = await tx.clientSource.create({
                 data: {
@@ -184,15 +205,19 @@ async function startVisit(prisma, userId, input) {
                 },
                 select: { id: true, sourceType: true, name: true, phone: true, details: true }
             });
+        } else if (normalized.companyId) {
+            const ownOrientation = await tx.orientation.findFirst({
+                where: { salesId: userId, companyId: normalized.companyId, activityType: "ORIENTATION" },
+                select: { companyId: true }
+            });
+            if (!ownOrientation) throw httpError(403, "You can only select a Company you have oriented");
+            companyId = ownOrientation.companyId;
         } else {
             clientSource = await tx.clientSource.findFirst({
-                where: {
-                    id: normalized.clientSourceId,
-                    createdById: userId
-                },
+                where: { id: normalized.clientSourceId, createdById: userId },
                 select: { id: true, sourceType: true, name: true, phone: true, details: true }
             });
-            if (!clientSource) throw httpError(403, "The selected client source is not available for your account");
+            if (!clientSource) throw httpError(403, "The selected legacy source is not available for your account");
         }
 
         const startedAt = new Date();
@@ -201,7 +226,8 @@ async function startVisit(prisma, userId, input) {
                 salesId: userId,
                 clientId: client.id,
                 source: normalized.source,
-                clientSourceId: clientSource.id,
+                clientSourceId: clientSource?.id || null,
+                companyId,
                 startedAt,
                 startLatitude,
                 startLongitude,
@@ -211,6 +237,7 @@ async function startVisit(prisma, userId, input) {
             include: {
                 client: { select: { id: true, name: true, phone: true, email: true } },
                 clientSource: { select: { id: true, sourceType: true, name: true, phone: true, details: true } },
+                company: { select: { id: true, name: true } },
                 sales: { select: { id: true, fullName: true } }
             }
         });
@@ -266,6 +293,7 @@ async function completeVisit(prisma, userId, visitId, input) {
 module.exports = {
     getActiveVisit,
     getVisitOptions,
+    listVisits,
     normalizeVisitInput,
     parseCoordinate,
     DIRECT_SOURCE_TYPES,

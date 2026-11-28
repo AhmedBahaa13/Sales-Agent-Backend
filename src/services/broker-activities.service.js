@@ -112,6 +112,21 @@ async function getBrokerActivityOptions(prisma, userId) {
     };
 }
 
+async function listBrokerActivities(prisma, user, activityType) {
+    const { getVisibleSalesIds } = require("../utils/sales-scope");
+    const salesIds = await getVisibleSalesIds(prisma, user);
+    if (!salesIds.length) return [];
+    return prisma.orientation.findMany({
+        where: { salesId: { in: salesIds }, activityType },
+        orderBy: { startedAt: "desc" },
+        take: 200,
+        include: {
+            company: { select: { id: true, name: true } },
+            sales: { select: { id: true, fullName: true, email: true } }
+        }
+    });
+}
+
 async function createBrokerActivity(prisma, userId, input) {
     const normalized = normalizeActivityInput(input);
 
@@ -185,7 +200,7 @@ async function createBrokerActivity(prisma, userId, input) {
     });
 }
 
-async function completeBrokerActivity(prisma, userId, activityId, input = {}) {
+async function completeBrokerActivity(prisma, userId, activityId, input = {}, expectedActivityType = null) {
     const endLatitude = parseCoordinate(input.endLatitude, -90, 90, "End latitude");
     const endLongitude = parseCoordinate(input.endLongitude, -180, 180, "End longitude");
 
@@ -203,6 +218,9 @@ async function completeBrokerActivity(prisma, userId, activityId, input = {}) {
         });
         if (!activity) throw httpError(404, "Activity not found");
         if (activity.salesId !== userId) throw httpError(403, "You can only complete your own activities");
+        if (expectedActivityType && activity.activityType !== expectedActivityType) {
+            throw httpError(404, "Activity not found in this feature");
+        }
         if (activity.status !== "IN_PROGRESS") throw httpError(409, "Only in-progress activities can be completed");
 
         const endedAt = new Date();
@@ -228,6 +246,7 @@ module.exports = {
     parseCoordinate,
     normalizeActivityInput,
     getBrokerActivityOptions,
+    listBrokerActivities,
     createBrokerActivity,
     completeBrokerActivity
 };
