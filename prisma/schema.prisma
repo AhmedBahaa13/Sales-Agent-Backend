@@ -184,7 +184,9 @@ model Orientation {
 model Ad {
   id        String   @id @default(cuid())
   salesId   String
+  title     String   @default("") @db.VarChar(180)
   link      String   @db.VarChar(2048)
+  adSource  String   @default("Other") @db.VarChar(80)
   createdAt DateTime @default(now()) @db.DateTime(3)
 
   sales User @relation(fields: [salesId], references: [id], onDelete: Restrict)
