@@ -1,5 +1,6 @@
 const express = require("express");
 const { authenticateToken, allowRoles } = require("../middleware/auth.middleware");
+const { normalizeAdInput, detectAdSource } = require("../services/ads.service");
 
 const router = express.Router();
 router.use(authenticateToken);
@@ -25,11 +26,16 @@ async function visibleSalesIds(prisma, user) {
 router.get("/", async (req, res, next) => {
     try {
         const salesIds = await visibleSalesIds(req.prisma, req.currentUser);
-        const ads = salesIds.length ? await req.prisma.ad.findMany({
+        const rows = salesIds.length ? await req.prisma.ad.findMany({
             where: { salesId: { in: salesIds } },
             include: { sales: { select: { id: true, fullName: true } } },
             orderBy: { createdAt: "desc" }
         }) : [];
+        const ads = rows.map(ad => ({
+            ...ad,
+            title: ad.title?.trim() || `${ad.adSource || detectAdSource(ad.link)} Ad`,
+            adSource: ad.adSource || detectAdSource(ad.link)
+        }));
         return res.json({ ads });
     } catch (error) {
         return next(error);
@@ -38,19 +44,21 @@ router.get("/", async (req, res, next) => {
 
 router.post("/", allowRoles("SALES_MAN"), async (req, res, next) => {
     try {
-        const link = typeof req.body?.link === "string" ? req.body.link.trim() : "";
-        if (!link || link.length > 2048) return res.status(400).json({ message: "A valid ad link is required" });
-        let parsed;
-        try { parsed = new URL(link); } catch (_) {
-            return res.status(400).json({ message: "Ad link must be a valid HTTP or HTTPS URL" });
-        }
-        if (!["http:", "https:"].includes(parsed.protocol)) {
-            return res.status(400).json({ message: "Ad link must be a valid HTTP or HTTPS URL" });
+        let input;
+        try {
+            input = normalizeAdInput(req.body || {});
+        } catch (error) {
+            return res.status(error.status || 400).json({ message: error.message });
         }
 
         const ad = await req.prisma.ad.create({
-            data: { salesId: req.userId, link },
-            select: { id: true, salesId: true, link: true, createdAt: true }
+            data: {
+                salesId: req.userId,
+                title: input.title,
+                link: input.link,
+                adSource: input.adSource
+            },
+            select: { id: true, salesId: true, title: true, link: true, adSource: true, createdAt: true }
         });
         return res.status(201).json({ success: true, ad });
     } catch (error) {
