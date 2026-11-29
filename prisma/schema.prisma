@@ -136,6 +136,7 @@ model Visit {
   source          VisitSource
   clientSourceId  String?
   companyId       String?
+  activityType    String      @default("VISIT") @db.VarChar(20)
   startedAt       DateTime    @db.DateTime(3)
   endedAt         DateTime?   @db.DateTime(3)
   startLatitude   Decimal     @db.Decimal(10, 7)
@@ -152,6 +153,7 @@ model Visit {
   company      Company?      @relation(fields: [companyId], references: [id], onDelete: Restrict)
 
   @@index([salesId, status, startedAt])
+  @@index([salesId, activityType, status, startedAt], map: "visit_sales_activity_status_started_idx")
   @@index([clientId, startedAt])
   @@index([clientSourceId])
   @@index([companyId])

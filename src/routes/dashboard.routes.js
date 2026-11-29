@@ -54,6 +54,83 @@ function getSalesIdsForRole(user, users, teams) {
     return [user.id];
 }
 
+function buildManagerHierarchy(user, salesUsers, teams, visits) {
+    const visitsBySalesId = new Map();
+    for (const visit of visits) {
+        const rows = visitsBySalesId.get(visit.salesId) || [];
+        rows.push(visit);
+        visitsBySalesId.set(visit.salesId, rows);
+    }
+
+    const managers = [];
+    const managersById = new Map();
+    for (const team of teams) {
+        let manager = managersById.get(team.managerId);
+        if (!manager) {
+            manager = { id: team.managerId, name: team.manager.fullName, visitCount: 0, teams: [], unassignedVisits: [] };
+            managersById.set(team.managerId, manager);
+            managers.push(manager);
+        }
+
+        const teamVisitCount = team.members.reduce(
+            (count, member) => count + (visitsBySalesId.get(member.id)?.length || 0),
+            0
+        );
+        manager.visitCount += teamVisitCount;
+        manager.teams.push({
+            id: team.id,
+            name: team.name,
+            visitCount: teamVisitCount,
+            agents: team.members.map(member => {
+                const memberVisits = visitsBySalesId.get(member.id) || [];
+                return {
+                    id: member.id,
+                    name: member.fullName,
+                    visitCount: memberVisits.length,
+                    visits: memberVisits.map(visit => ({
+                        id: visit.id,
+                        recordType: visit.activityType === "MEETING" ? "MEETING" : "APP_VISIT",
+                        activityType: visit.activityType || "VISIT",
+                        type: visit.activityType || "VISIT",
+                        clientName: visit.client.name,
+                        clientPhone: visit.client.phone,
+                        source: visit.source,
+                        scheduledAt: visit.startedAt,
+                        startedAt: visit.startedAt,
+                        endedAt: visit.endedAt,
+                        status: visit.status,
+                        salesAgent: visit.sales.fullName
+                    }))
+                };
+            })
+        });
+    }
+
+    const unassignedAgents = user.role === "OPERATION_DIRECTOR"
+        ? salesUsers
+            .filter(sales => !sales.teamId)
+            .map(sales => ({
+                id: sales.id,
+                name: sales.fullName,
+                visitCount: (visitsBySalesId.get(sales.id) || []).length,
+                visits: []
+            }))
+        : [];
+
+    return {
+        managers,
+        unassignedAgents,
+        unassignedVisits: [],
+        summary: {
+            managers: teams.length ? managersById.size : 0,
+            teams: teams.length,
+            unassignedAgents: salesUsers.filter(sales => !sales.teamId).length,
+            visits: visits.length,
+            unassignedVisits: 0
+        }
+    };
+}
+
 router.get("/metrics", async (req, res, next) => {
     try {
         const { getVisibleSalesIds } = require("../utils/sales-scope");
@@ -84,33 +161,53 @@ router.get("/metrics", async (req, res, next) => {
         }
 
         const dateFilter = startDate ? { gte: startDate } : undefined;
-        const visitWhere = { salesId: { in: salesIds }, ...(dateFilter ? { startedAt: dateFilter } : {}) };
-        const activityWhere = { salesId: { in: salesIds }, ...(dateFilter ? { startedAt: dateFilter } : {}) };
         const adWhere = { salesId: { in: salesIds }, ...(dateFilter ? { createdAt: dateFilter } : {}) };
 
-        const [
-            visits, completedVisits, pendingVisits,
-            orientations, completedOrientations, pendingOrientations,
-            workshops, completedWorkshops, pendingWorkshops, ads
-        ] = await Promise.all([
-            req.prisma.visit.count({ where: visitWhere }),
-            req.prisma.visit.count({ where: { ...visitWhere, status: "COMPLETED" } }),
-            req.prisma.visit.count({ where: { ...visitWhere, status: "IN_PROGRESS" } }),
-            req.prisma.orientation.count({ where: { ...activityWhere, activityType: "ORIENTATION" } }),
-            req.prisma.orientation.count({ where: { ...activityWhere, activityType: "ORIENTATION", status: "COMPLETED" } }),
-            req.prisma.orientation.count({ where: { ...activityWhere, activityType: "ORIENTATION", status: "IN_PROGRESS" } }),
-            req.prisma.orientation.count({ where: { ...activityWhere, activityType: "WORKSHOP" } }),
-            req.prisma.orientation.count({ where: { ...activityWhere, activityType: "WORKSHOP", status: "COMPLETED" } }),
-            req.prisma.orientation.count({ where: { ...activityWhere, activityType: "WORKSHOP", status: "IN_PROGRESS" } }),
+        const placeholders = salesIds.map(() => "?").join(",");
+        const dateClause = startDate ? " AND `startedAt` >= ?" : "";
+        const dateParams = startDate ? [startDate] : [];
+        const [visitStatsRows, activityStatsRows, ads] = await Promise.all([
+            req.prisma.$queryRawUnsafe(
+                "SELECT `activityType`, COUNT(*) AS total, " +
+                "COALESCE(SUM(`status` = 'COMPLETED'), 0) AS completed, " +
+                "COALESCE(SUM(`status` = 'IN_PROGRESS'), 0) AS pending " +
+                "FROM `visit` WHERE `salesId` IN (" + placeholders + ")" + dateClause +
+                " GROUP BY `activityType`",
+                ...salesIds, ...dateParams
+            ),
+            req.prisma.$queryRawUnsafe(
+                "SELECT `activityType`, COUNT(*) AS total, " +
+                "COALESCE(SUM(`status` = 'COMPLETED'), 0) AS completed, " +
+                "COALESCE(SUM(`status` = 'IN_PROGRESS'), 0) AS pending " +
+                "FROM `orientation` WHERE `salesId` IN (" + placeholders + ")" + dateClause +
+                " GROUP BY `activityType`",
+                ...salesIds, ...dateParams
+            ),
             req.prisma.ad.count({ where: adWhere })
         ]);
 
-        const completed = completedVisits + completedOrientations + completedWorkshops;
-        const pending = pendingVisits + pendingOrientations + pendingWorkshops;
+        const toCount = value => Number(value ?? 0);
+        const visitStats = new Map(visitStatsRows.map(row => [String(row.activityType || "VISIT"), row]));
+        const regularVisitStats = visitStats.get("VISIT") || {};
+        const meetingStats = visitStats.get("MEETING") || {};
+        const activityStats = new Map(activityStatsRows.map(row => [String(row.activityType), row]));
+        const orientationStats = activityStats.get("ORIENTATION") || {};
+        const workshopStats = activityStats.get("WORKSHOP") || {};
+        const visits = toCount(regularVisitStats.total);
+        const meetings = toCount(meetingStats.total);
+        const orientations = toCount(orientationStats.total);
+        const workshops = toCount(workshopStats.total);
+        const completedVisits = toCount(regularVisitStats.completed);
+        const pendingVisits = toCount(regularVisitStats.pending);
+        const completedMeetings = toCount(meetingStats.completed);
+        const pendingMeetings = toCount(meetingStats.pending);
+        const completedOrientations = toCount(orientationStats.completed);
+        const pendingOrientations = toCount(orientationStats.pending);
+        const completedWorkshops = toCount(workshopStats.completed);
+        const pendingWorkshops = toCount(workshopStats.pending);
+        const completed = completedVisits + completedMeetings + completedOrientations + completedWorkshops;
+        const pending = pendingVisits + pendingMeetings + pendingOrientations + pendingWorkshops;
         const tracked = completed + pending;
-        const placeholders = salesIds.map(() => "?").join(",");
-        const dateClause = startDate ? " AND startedAt >= ?" : "";
-        const dateParams = startDate ? [startDate] : [];
         const avgSql =
             "SELECT AVG(TIMESTAMPDIFF(SECOND, startedAt, endedAt)) / 60 AS averageMinutes FROM (" +
             "SELECT startedAt, endedAt FROM visit WHERE salesId IN (" + placeholders + ") AND status = 'COMPLETED' AND endedAt IS NOT NULL" + dateClause +
@@ -124,44 +221,60 @@ router.get("/metrics", async (req, res, next) => {
         const averageDurationMinutes = avg == null ? null : Math.round(Number(avg));
 
         const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 5, 1);
-        async function monthlyCounts(table, dateColumn, filterSql = "") {
+        async function monthlyCounts(table, dateColumn) {
             const sql =
-                "SELECT DATE_FORMAT(`" + dateColumn + "`, '%Y-%m') AS monthKey, COUNT(*) AS total " +
+            "SELECT DATE_FORMAT(`" + dateColumn + "`, '%Y-%m') AS monthKey, COUNT(*) AS total " +
                 "FROM `" + table + "` WHERE salesId IN (" + placeholders + ") AND `" + dateColumn + "` >= ? " +
-                filterSql + " GROUP BY DATE_FORMAT(`" + dateColumn + "`, '%Y-%m')";
+                "GROUP BY DATE_FORMAT(`" + dateColumn + "`, '%Y-%m')";
             return req.prisma.$queryRawUnsafe(sql, ...salesIds, sixMonthsAgo);
         }
-        const [visitMonths, orientationMonths, workshopMonths, adMonths] = await Promise.all([
-            monthlyCounts("visit", "startedAt"),
-            monthlyCounts("orientation", "startedAt", "AND activityType = 'ORIENTATION'"),
-            monthlyCounts("orientation", "startedAt", "AND activityType = 'WORKSHOP'"),
+        const [visitMonths, orientationMonths, adMonths] = await Promise.all([
+            req.prisma.$queryRawUnsafe(
+                "SELECT DATE_FORMAT(`startedAt`, '%Y-%m') AS monthKey, `activityType`, COUNT(*) AS total " +
+                "FROM `visit` WHERE `salesId` IN (" + placeholders + ") AND `startedAt` >= ? " +
+                "GROUP BY DATE_FORMAT(`startedAt`, '%Y-%m'), `activityType`",
+                ...salesIds, sixMonthsAgo
+            ),
+            req.prisma.$queryRawUnsafe(
+                "SELECT DATE_FORMAT(`startedAt`, '%Y-%m') AS monthKey, `activityType`, COUNT(*) AS total " +
+                "FROM `orientation` WHERE `salesId` IN (" + placeholders + ") AND `startedAt` >= ? " +
+                "GROUP BY DATE_FORMAT(`startedAt`, '%Y-%m'), `activityType`",
+                ...salesIds, sixMonthsAgo
+            ),
             monthlyCounts("ad", "createdAt")
         ]);
         const makeMap = rows => new Map(rows.map(row => [String(row.monthKey), Number(row.total)]));
-        const visitMap = makeMap(visitMonths);
-        const orientationMap = makeMap(orientationMonths);
-        const workshopMap = makeMap(workshopMonths);
+        const visitMap = new Map(visitMonths.map(row => [
+            String(row.activityType || "VISIT") + ":" + String(row.monthKey),
+            Number(row.total)
+        ]));
+        const orientationMap = new Map(orientationMonths.map(row => [
+            String(row.activityType) + ":" + String(row.monthKey),
+            Number(row.total)
+        ]));
         const adMap = makeMap(adMonths);
         const trend = [];
         for (let offset = 5; offset >= 0; offset -= 1) {
             const month = new Date(now.getFullYear(), now.getMonth() - offset, 1);
             const key = month.getFullYear() + "-" + String(month.getMonth() + 1).padStart(2, "0");
-            const visitCount = visitMap.get(key) || 0;
-            const orientationCount = orientationMap.get(key) || 0;
-            const workshopCount = workshopMap.get(key) || 0;
+            const visitCount = visitMap.get("VISIT:" + key) || 0;
+            const meetingCount = visitMap.get("MEETING:" + key) || 0;
+            const orientationCount = orientationMap.get("ORIENTATION:" + key) || 0;
+            const workshopCount = orientationMap.get("WORKSHOP:" + key) || 0;
             const adCount = adMap.get(key) || 0;
             trend.push({
                 month: key,
                 label: month.toLocaleString("en", { month: "short" }),
                 visits: visitCount,
+                meetings: meetingCount,
                 orientations: orientationCount,
                 workshops: workshopCount,
                 ads: adCount,
-                total: visitCount + orientationCount + workshopCount + adCount
+                total: visitCount + meetingCount + orientationCount + workshopCount + adCount
             });
         }
 
-        const metrics = { meetings: 0, visits, orientations, workshops, ads };
+        const metrics = { meetings, visits, orientations, workshops, ads };
         return res.json({
             period,
             generatedAt: new Date().toISOString(),
@@ -174,6 +287,65 @@ router.get("/metrics", async (req, res, next) => {
             },
             trend,
             activityMix: Object.entries(metrics).map(([type, count]) => ({ type, count }))
+        });
+    } catch (error) {
+        return next(error);
+    }
+});
+
+router.get("/admin-visits", async (req, res, next) => {
+    try {
+        const user = await req.prisma.user.findUnique({
+            where: { id: req.userId },
+            select: { id: true, fullName: true, email: true, phone: true, role: true, teamId: true, isActive: true }
+        });
+        if (!user || !user.isActive) return res.status(401).json({ message: "User account is unavailable" });
+        if (user.role !== "OPERATION_DIRECTOR" && user.role !== "SALES_MANAGER") {
+            return res.status(403).json({ message: "Admin visit access is required" });
+        }
+
+        const [salesUsers, teams] = await Promise.all([
+            req.prisma.user.findMany({
+                where: { role: "SALES_MAN" },
+                select: { id: true, fullName: true, email: true, teamId: true }
+            }),
+            req.prisma.team.findMany({
+                where: user.role === "OPERATION_DIRECTOR"
+                    ? { isActive: true }
+                    : { managerId: user.id, isActive: true },
+                include: {
+                    manager: { select: { id: true, fullName: true } },
+                    members: {
+                        where: { role: "SALES_MAN" },
+                        select: { id: true, fullName: true, email: true, role: true, isActive: true }
+                    }
+                },
+                orderBy: { name: "asc" }
+            })
+        ]);
+
+        const salesIds = getSalesIdsForRole(user, salesUsers, teams);
+        const visits = salesIds.length
+            ? await req.prisma.visit.findMany({
+                where: { salesId: { in: salesIds } },
+                orderBy: { startedAt: "desc" },
+                select: {
+                    id: true,
+                    salesId: true,
+                    source: true,
+                    activityType: true,
+                    startedAt: true,
+                    endedAt: true,
+                    status: true,
+                    client: { select: { name: true, phone: true } },
+                    sales: { select: { fullName: true } }
+                }
+            })
+            : [];
+
+        return res.json({
+            user,
+            managerHierarchy: buildManagerHierarchy(user, salesUsers, teams, visits)
         });
     } catch (error) {
         return next(error);
@@ -266,15 +438,19 @@ router.get("/overview", async (req, res, next) => {
                     : Promise.resolve([])
         ]);
 
-        const ownVisits = visits.filter(visit => visit.salesId === user.id);
-        const completedVisits = visits.filter(visit => visit.status === "COMPLETED");
-        const inProgressVisits = visits.filter(visit => visit.status === "IN_PROGRESS");
+        const visitRecords = visits.filter(visit => (visit.activityType || "VISIT") === "VISIT");
+        const meetingRecords = visits.filter(visit => visit.activityType === "MEETING");
+        const ownVisits = visitRecords.filter(visit => visit.salesId === user.id);
+        const completedVisits = visitRecords.filter(visit => visit.status === "COMPLETED");
+        const inProgressVisits = visitRecords.filter(visit => visit.status === "IN_PROGRESS");
         const orientationOnly = orientations.filter(item => item.activityType === "ORIENTATION");
         const workshops = orientations.filter(item => item.activityType === "WORKSHOP");
 
         const databaseVisits = visits.map(visit => ({
             id: visit.id,
-            recordType: "APP_VISIT",
+            recordType: visit.activityType === "MEETING" ? "MEETING" : "APP_VISIT",
+            activityType: visit.activityType || "VISIT",
+            type: visit.activityType || "VISIT",
             salesId: visit.salesId,
             salesAgent: visit.sales.fullName,
             createdBy: visit.sales.fullName,
@@ -284,10 +460,10 @@ router.get("/overview", async (req, res, next) => {
             clientEmail: visit.client.email,
             source: visit.source,
             clientSourceId: visit.clientSourceId,
-            clientSourceType: visit.clientSource.sourceType,
-            clientSourceName: visit.clientSource.name,
-            clientSourcePhone: visit.clientSource.phone,
-            clientSourceDetails: visit.clientSource.details,
+            clientSourceType: visit.clientSource?.sourceType || null,
+            clientSourceName: visit.clientSource?.name || null,
+            clientSourcePhone: visit.clientSource?.phone || null,
+            clientSourceDetails: visit.clientSource?.details || null,
             startedAt: visit.startedAt,
             scheduledAt: visit.startedAt,
             endedAt: visit.endedAt,
@@ -358,8 +534,8 @@ router.get("/overview", async (req, res, next) => {
             companies: allCompanies.length,
             members: effectiveSalesIds.length,
             teams: teams.length,
-            visits: visits.length,
-            visitsInPeriod: visits.length,
+            visits: visitRecords.length,
+            visitsInPeriod: visitRecords.length,
             completedVisits: completedVisits.length,
             pendingVisits: inProgressVisits.length,
             cancelledVisits: 0,
@@ -373,8 +549,8 @@ router.get("/overview", async (req, res, next) => {
         };
 
         const activityMetrics = {
-            meetings: 0,
-            visits: visits.length,
+            meetings: meetingRecords.length,
+            visits: visitRecords.length,
             orientations: orientationOnly.length,
             workshops: workshops.length,
             ads: ads.length
@@ -382,14 +558,14 @@ router.get("/overview", async (req, res, next) => {
         const visibleTeamsById = new Map(teams.map(team => [team.id, team]));
         const salesUsersById = new Map(salesUsers.map(sales => [sales.id, sales]));
 
-        const visitsByTeam = countBy(visits, visit => {
+        const visitsByTeam = countBy(visitRecords, visit => {
             const sales = salesUsersById.get(visit.salesId);
             return sales?.teamId
                 ? visibleTeamsById.get(sales.teamId)?.name
                 : "Unassigned";
         });
-        const visitsByClient = countBy(visits, visit => visit.client.name);
-        const visitsByCreator = countBy(visits, visit => visit.sales.fullName);
+        const visitsByClient = countBy(visitRecords, visit => visit.client.name);
+        const visitsByCreator = countBy(visitRecords, visit => visit.sales.fullName);
         const orientationByCompany = countBy(orientations, item => item.company.name);
         const orientationByAgent = countBy(orientations, item => item.sales.fullName);
         const orientationByManager = countBy(orientations, item => {
@@ -399,53 +575,7 @@ router.get("/overview", async (req, res, next) => {
         });
 
         const managerHierarchy = user.role === "OPERATION_DIRECTOR" || user.role === "SALES_MANAGER"
-            ? {
-                managers: teams.reduce((groups, team) => {
-                    let manager = groups.find(item => item.id === team.managerId);
-                    if (!manager) {
-                        manager = { id: team.managerId, name: team.manager.fullName, visitCount: 0, teams: [], unassignedVisits: [] };
-                        groups.push(manager);
-                    }
-                    const teamVisitRows = visits.filter(visit => team.members.some(member => member.id === visit.salesId));
-                    manager.visitCount += teamVisitRows.length;
-                    manager.teams.push({
-                        id: team.id,
-                        name: team.name,
-                        visitCount: teamVisitRows.length,
-                        agents: team.members.map(member => {
-                            const memberVisits = visits.filter(visit => visit.salesId === member.id);
-                            return {
-                                name: member.fullName,
-                                visitCount: memberVisits.length,
-                                visits: memberVisits.map(visit => ({
-                                    id: visit.id,
-                                    recordType: "APP_VISIT",
-                                    clientName: visit.client.name,
-                                    clientPhone: visit.client.phone,
-                                    source: visit.source,
-                                    scheduledAt: visit.startedAt,
-                                    startedAt: visit.startedAt,
-                                    endedAt: visit.endedAt,
-                                    status: visit.status,
-                                    salesAgent: visit.sales.fullName
-                                }))
-                            };
-                        })
-                    });
-                    return groups;
-                }, []),
-                unassignedAgents: user.role === "OPERATION_DIRECTOR"
-                    ? salesUsers.filter(sales => !sales.teamId).map(sales => ({ name: sales.fullName, visitCount: visits.filter(visit => visit.salesId === sales.id).length, visits: [] }))
-                    : [],
-                unassignedVisits: [],
-                summary: {
-                    managers: teams.length ? new Set(teams.map(team => team.managerId)).size : 0,
-                    teams: teams.length,
-                    unassignedAgents: salesUsers.filter(sales => !sales.teamId).length,
-                    visits: visits.length,
-                    unassignedVisits: 0
-                }
-            }
+            ? buildManagerHierarchy(user, salesUsers, teams, visits)
             : null;
 
         return res.json({

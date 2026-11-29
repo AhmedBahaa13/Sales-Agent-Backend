@@ -381,7 +381,9 @@ function buildManagerVisitHierarchy(orientationRows, sourceRecords, databaseVisi
             getSourceTeams(source || {})[0] || "Unassigned team";
         const visit = {
             id: databaseVisit.id,
-            recordType: "APP_VISIT",
+            recordType: databaseVisit.activityType === "MEETING" ? "MEETING" : "APP_VISIT",
+            activityType: databaseVisit.activityType || "VISIT",
+            type: databaseVisit.activityType || "VISIT",
             companyName: databaseVisit.company?.name || "—",
             teamName: databaseVisit.team?.name || teamName,
             clientName: databaseVisit.clientName,

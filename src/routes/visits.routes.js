@@ -14,11 +14,16 @@ const clean = value => value == null ? null : String(value).trim() || null;
 
 router.get("/", async (req, res, next) => {
     try {
-        const rows = await listVisits(req.prisma, req.currentUser);
+        const requestedType = clean(req.query.activityType)?.toUpperCase() || null;
+        if (requestedType && !["VISIT", "MEETING"].includes(requestedType)) {
+            return res.status(400).json({ message: "Activity type must be VISIT or MEETING" });
+        }
+        const rows = await listVisits(req.prisma, req.currentUser, requestedType);
         const visits = rows.map(visit => ({
             id: visit.id,
-            recordType: "APP_VISIT",
-            activityType: "VISIT",
+            recordType: visit.activityType === "MEETING" ? "MEETING" : "APP_VISIT",
+            activityType: visit.activityType || "VISIT",
+            type: visit.activityType || "VISIT",
             salesId: visit.salesId,
             salesAgent: visit.sales.fullName,
             createdBy: visit.sales.fullName,
@@ -59,13 +64,15 @@ router.post("/", allowRoles("SALES_MAN"), async (req, res, next) => {
         const visit = await startVisit(req.prisma, req.userId, req.body || {});
         return res.status(201).json({
             success: true,
-            message: "Visit started successfully",
+            message: visit.activityType === "MEETING" ? "Meeting started successfully" : "Visit started successfully",
             visit: {
                 id: visit.id,
                 salesId: visit.salesId,
                 salesName: visit.sales.fullName,
                 client: visit.client,
                 source: visit.source,
+                recordType: visit.activityType === "MEETING" ? "MEETING" : "APP_VISIT",
+                activityType: visit.activityType || "VISIT",
                 clientSource: visit.clientSource,
                 company: visit.company,
                 startedAt: visit.startedAt,
@@ -90,7 +97,11 @@ router.patch("/:id/complete", allowRoles("SALES_MAN"), async (req, res, next) =>
         const visitId = clean(req.params.id);
         if (!visitId) return res.status(400).json({ message: "Visit ID is required" });
         const visit = await completeVisit(req.prisma, req.userId, visitId, req.body || {});
-        return res.json({ success: true, message: "Visit completed successfully", visit });
+        return res.json({
+            success: true,
+            message: visit.activityType === "MEETING" ? "Meeting completed successfully" : "Visit completed successfully",
+            visit
+        });
     } catch (error) {
         if (error.status) return res.status(error.status).json({ message: error.message });
         return next(error);

@@ -28,6 +28,7 @@ async function getActiveVisit(prisma, salesId) {
         select: {
             id: true,
             source: true,
+            activityType: true,
             startedAt: true,
             client: { select: { id: true, name: true, phone: true } },
             clientSource: { select: { id: true, sourceType: true, name: true } },
@@ -41,6 +42,7 @@ async function getActiveVisit(prisma, salesId) {
         clientName: visit.client.name,
         clientPhone: visit.client.phone,
         source: visit.source,
+        activityType: visit.activityType || "VISIT",
         clientSource: visit.clientSource,
         company: visit.company,
         startedAt: visit.startedAt
@@ -79,6 +81,7 @@ async function getVisitOptions(prisma, userId) {
 }
 
 function normalizeVisitInput(input = {}) {
+    const activityType = String(input.activityType || "VISIT").trim().toUpperCase();
     const clientName = clean(input.clientName);
     const clientPhone = clean(input.clientPhone);
     const clientEmail = clean(input.clientEmail);
@@ -94,6 +97,9 @@ function normalizeVisitInput(input = {}) {
 
     if (!clientName || clientName.length > 150) {
         throw httpError(400, "Client name is required and must not exceed 150 characters");
+    }
+    if (!["VISIT", "MEETING"].includes(activityType)) {
+        throw httpError(400, "Activity type must be VISIT or MEETING");
     }
     if (clientPhone && clientPhone.length > 40) {
         throw httpError(400, "Client phone must not exceed 40 characters");
@@ -120,17 +126,17 @@ function normalizeVisitInput(input = {}) {
     }
 
     return {
-        clientName, clientPhone, clientEmail, source, clientSourceId, companyId,
+        clientName, clientPhone, clientEmail, source, clientSourceId, companyId, activityType,
         sourceDetails: source === "DIRECT" ? { sourceType, name: sourceName, phone: sourcePhone, details: sourceDetails } : null,
         notes
     };
 }
 
-async function listVisits(prisma, user) {
+async function listVisits(prisma, user, activityType = null) {
     const salesIds = await getVisibleSalesIds(prisma, user);
     if (!salesIds.length) return [];
     return prisma.visit.findMany({
-        where: { salesId: { in: salesIds } },
+        where: { salesId: { in: salesIds }, ...(activityType ? { activityType } : {}) },
         orderBy: { startedAt: "desc" },
         take: 200,
         include: {
@@ -226,6 +232,7 @@ async function startVisit(prisma, userId, input) {
                 salesId: userId,
                 clientId: client.id,
                 source: normalized.source,
+                activityType: normalized.activityType,
                 clientSourceId: clientSource?.id || null,
                 companyId,
                 startedAt,
@@ -262,7 +269,7 @@ async function completeVisit(prisma, userId, visitId, input) {
 
         const current = await tx.visit.findUnique({
             where: { id: visitId },
-            select: { id: true, status: true, salesId: true, startedAt: true }
+            select: { id: true, status: true, salesId: true, activityType: true, startedAt: true }
         });
         if (!current) throw httpError(404, "Visit not found");
         if (current.salesId !== userId) throw httpError(403, "You can only complete your own visits");
@@ -281,6 +288,7 @@ async function completeVisit(prisma, userId, visitId, input) {
 
         return {
             id: current.id,
+            activityType: current.activityType || "VISIT",
             status: "COMPLETED",
             startedAt: current.startedAt,
             endedAt,
